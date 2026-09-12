@@ -49,7 +49,7 @@ export default class Run extends SfCommand<void> {
       summary: messages.getMessage('flags.output-file.summary'),
       char: 'f'
     }),
-    'sequential': Flags.boolean({
+    sequential: Flags.boolean({
       summary: messages.getMessage('flags.sequential.summary'),
       char: 's',
       default: false
