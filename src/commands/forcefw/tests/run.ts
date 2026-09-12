@@ -15,7 +15,7 @@
  */
 import { exit } from 'node:process';
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
-import { Messages } from '@salesforce/core';
+import { Messages, Connection } from '@salesforce/core';
 import { TestService } from '@salesforce/apex-node/lib/src/tests/testService.js';
 import {
   TestLevel,
@@ -23,7 +23,6 @@ import {
   SyncTestConfiguration,
   AsyncTestConfiguration,
   ApexTestResultOutcome,
-  ApexTestResultData,
 } from '@salesforce/apex-node/lib/src/tests/types.js';
 import {
   getFailures,
@@ -48,16 +47,22 @@ export default class Run extends SfCommand<void> {
     'target-org': Flags.optionalOrg(),
     'output-file': Flags.file({
       summary: messages.getMessage('flags.output-file.summary'),
-      char: 'f',
+      char: 'f'
+    }),
+    'sequential': Flags.boolean({
+      summary: messages.getMessage('flags.sequential.summary'),
+      char: 's',
+      default: false
     }),
     verbose: Flags.boolean({
       summary: messages.getMessage('flags.verbose.summary'),
       char: 'v',
-      default: false,
-    }),
+      default: false
+    })
   };
 
   private verbose = false;
+  private sequential = false;
 
   private static getOutputFile(name: string): OutputFile | undefined {
     if (name) {
@@ -75,26 +80,32 @@ export default class Run extends SfCommand<void> {
   public async run(): Promise<void> {
     const { flags } = await this.parse(Run);
     this.verbose = flags.verbose;
+    this.sequential = flags.sequential;
 
     const outputFile = Run.getOutputFile(flags['output-file'] ?? '');
-    const service = new TestService(flags['target-org'].getConnection('64.0'));
-    const allFailures = await this.runTestsAsync(service);
-    const reRunClasses = allFailures
-      .filter((test) => test.message?.match('.*UNABLE_TO_LOCK_ROW.*'))
-      .map((test) => test.apexClass.name)
-      .filter((value, index, array) => array.indexOf(value) === index)
-      .sort(caselessCompareString);
+    const connection = flags['target-org'].getConnection('67.0');
+    let results = await this.runTests(connection);
 
-    if (this.verbose && reRunClasses.length > 0) {
-      this.log('-- following tests will be re-run: ' + reRunClasses.join(', '));
+    if (!this.sequential) {
+      const reRunClasses = results
+          .filter((test) => test.message?.match('.*UNABLE_TO_LOCK_ROW.*'))
+          .map((test) => test.className)
+          .filter((value, index, array) => array.indexOf(value) === index)
+          .sort(caselessCompareString);
+
+      if (this.verbose && reRunClasses.length > 0) {
+        this.log('-- following tests will be re-run: ' + reRunClasses.join(', '));
+      }
+
+      const nonReRunnableFailures = results
+          .filter((test) => !test.message?.includes('UNABLE_TO_LOCK_ROW'))
+          .sort(caselessCompareTestFailure);
+
+      if (reRunClasses.length > 0) {
+        results = await this.runTestsSync(new TestService(connection), reRunClasses, nonReRunnableFailures);
+      }
     }
 
-    const nonReRunnableFailures = allFailures
-      .filter((test) => !test.message?.includes('UNABLE_TO_LOCK_ROW'))
-      .map((test) => toTestFailure(test))
-      .sort(caselessCompareTestFailure);
-
-    const results = await this.runTestsSync(service, reRunClasses, nonReRunnableFailures);
     const hasErrors = results.length > 0;
     if (hasErrors) {
       if (outputFile) {
@@ -119,17 +130,31 @@ export default class Run extends SfCommand<void> {
     exit(hasErrors ? 1 : 0);
   }
 
-  private async runTestsAsync(service: TestService): Promise<ApexTestResultData[]> {
+  private async runTests(connection: Connection): Promise<TestFailure[]> {
     if (this.verbose) {
-      this.log('-- starting asynchronous tests');
+      if (this.sequential) {
+        this.log('-- starting synchronous tests');
+      } else {
+        this.log('-- starting asynchronous tests');
+      }
     }
 
-    const asyncConfig = { skipCodeCoverage: true, testLevel: TestLevel.RunLocalTests } as AsyncTestConfiguration;
-    const asyncResult = (await service.runTestAsynchronous(asyncConfig)) as TestResult;
-    const results = getFailures(asyncResult.tests);
+    let results = [];
+    if (this.sequential) {
+      const allTestClasses = await this.getAllTestClasses(connection);
+      results = await this.runTestsSync(new TestService(connection), allTestClasses, []);
+    } else {
+      const asyncConfig = { skipCodeCoverage: true, testLevel: TestLevel.RunLocalTests } as AsyncTestConfiguration;
+      const asyncResult = (await new TestService(connection).runTestAsynchronous(asyncConfig)) as TestResult;
+      results = getFailures(asyncResult.tests).map(test => toTestFailure(test));
+    }
 
     if (this.verbose) {
-      this.log('-- asynchronous tests finished with ' + results.length + ' failure(s)');
+      if (this.sequential) {
+        this.log('-- synchronous tests finished with ' + results.length + ' failure(s)');
+      } else {
+        this.log('-- asynchronous tests finished with ' + results.length + ' failure(s)');
+      }
     }
 
     return results;
@@ -149,11 +174,11 @@ export default class Run extends SfCommand<void> {
       } as SyncTestConfiguration;
 
       if (this.verbose) {
-        this.log('-- re-running ' + classToRun + ' tests synchronously');
+        this.log('-- running ' + classToRun + ' tests synchronously');
       }
 
       const syncResult = (await service.runTestSynchronous(syncConfig)) as TestResult; // eslint-disable-line no-await-in-loop
-      const failures = getFailures(syncResult.tests).map((test) => toTestFailure(test));
+      const failures = getFailures(syncResult.tests).map(test => toTestFailure(test));
 
       if (this.verbose) {
         this.log('-- synchronous tests finished with ' + failures.length + ' failures');
@@ -163,5 +188,35 @@ export default class Run extends SfCommand<void> {
     }
 
     return allResults;
+  }
+
+  private async getAllTestClasses(conn:Connection): Promise<string[]> {
+    const soql = `
+      SELECT Id, Name, Status, Body
+      FROM ApexClass
+      WHERE Status = 'Active'
+      AND NamespacePrefix = ''
+      ORDER BY Name
+    `;
+
+    let result = await conn.tooling.query(soql);
+    const testClassNames = [];
+
+    while (true) {
+      for (const apexClass of result.records) {
+        const body = apexClass.Body || '';
+        if (/@IsTest\b/i.test(body) || /\btestMethod\b/i.test(body)) {
+          testClassNames.push(apexClass.Name);
+        }
+      }
+
+      if (result.done || !result.nextRecordsUrl) {
+        break;
+      }
+
+      result = await conn.tooling.queryMore(result.nextRecordsUrl);
+    }
+
+    return testClassNames;
   }
 }
