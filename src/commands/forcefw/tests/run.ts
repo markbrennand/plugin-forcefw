@@ -98,7 +98,7 @@ export default class Run extends SfCommand<void> {
       }
 
       const nonReRunnableFailures = results
-          .filter((test) => !test.message?.includes('UNABLE_TO_LOCK_ROW'))
+          .filter((test) => !reRunClasses.includes(test.className))
           .sort(caselessCompareTestFailure);
 
       if (reRunClasses.length > 0) {
